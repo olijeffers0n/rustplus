@@ -18,6 +18,11 @@ class RustInfo(Serializable):
         self._nexus: str = data.nexus
         self._nexus_id: int = data.nexus_id
         self._nexus_zone: str = data.nexus_zone
+        self._level_url: str = data.level_url
+        self._map_image_url: str = data.map_image_url
+        self._change_set: str = data.change_set
+        self._branch: str = data.branch
+        self._build_date: int = data.build_date
 
     @property
     def url(self) -> str:
@@ -75,10 +80,30 @@ class RustInfo(Serializable):
     def nexus_zone(self) -> str:
         return self._nexus_zone
 
+    @property
+    def level_url(self) -> str:
+        return self._level_url
+
+    @property
+    def map_image_url(self) -> str:
+        return self._map_image_url
+
+    @property
+    def change_set(self) -> str:
+        return self._change_set
+
+    @property
+    def branch(self) -> str:
+        return self._branch
+
+    @property
+    def build_date(self) -> int:
+        return self._build_date
+
     def __str__(self) -> str:
         return (
             "RustInfo[url={}, name={}, map={}, size={}, players={}, max_players={}, queued_players={}, seed={}, "
-            "wipe_time={}, header_image={}, logo_image={}, nexus={}, nexus_id={}, nexus_zone={}]".format(
+            "wipe_time={}, header_image={}, logo_image={}, nexus={}, nexus_id={}, nexus_zone={}, level_url={}, map_image_url={}, change_set={}, branch={}, build_date={}]".format(
                 self._url,
                 self._name,
                 self._map,
@@ -93,5 +118,10 @@ class RustInfo(Serializable):
                 self._nexus,
                 self._nexus_id,
                 self._nexus_zone,
+                self._level_url,
+                self._map_image_url,
+                self._change_set,
+                self._branch,
+                self._build_date,
             )
         )

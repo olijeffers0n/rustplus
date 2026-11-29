@@ -35,6 +35,15 @@ class AppCameraRaysEntityType(betterproto.Enum):
     Player = 2
 
 
+class AppCameraViewPlayerPose(betterproto.Enum):
+    Standing = 0
+    Ducked = 1
+    Sleeping = 2
+    Wounded = 3
+    Mounted = 4
+    Swimming = 5
+
+
 @dataclass(eq=False, repr=False)
 class Vector2(betterproto.Message):
     x: float = betterproto.float_field(1)
@@ -224,6 +233,8 @@ class AppBroadcast(betterproto.Message):
     clan_changed: "AppClanChanged" = betterproto.message_field(7)
     clan_message: "AppNewClanMessage" = betterproto.message_field(8)
     camera_rays: "AppCameraRays" = betterproto.message_field(10)
+    camera_trees: "AppTreeCells" = betterproto.message_field(11)
+    camera_view: "AppCameraView" = betterproto.message_field(12)
 
 
 @dataclass(eq=False, repr=False)
@@ -289,6 +300,11 @@ class AppInfo(betterproto.Message):
     nexus_id: int = betterproto.int32_field(14)
     nexus_zone: str = betterproto.string_field(15)
     cameras_enabled: bool = betterproto.bool_field(16)
+    level_url: str = betterproto.string_field(17)
+    map_image_url: str = betterproto.string_field(18)
+    change_set: str = betterproto.string_field(19)
+    branch: str = betterproto.string_field(20)
+    build_date: int = betterproto.uint64_field(21)
 
 
 @dataclass(eq=False, repr=False)
@@ -298,6 +314,9 @@ class AppTime(betterproto.Message):
     sunrise: float = betterproto.float_field(3)
     sunset: float = betterproto.float_field(4)
     time: float = betterproto.float_field(5)
+    year: int = betterproto.uint64_field(6)
+    month: int = betterproto.uint64_field(7)
+    day: int = betterproto.uint64_field(8)
 
 
 @dataclass(eq=False, repr=False)
@@ -473,6 +492,9 @@ class AppNewClanMessage(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class AppCameraSubscribe(betterproto.Message):
     camera_id: str = betterproto.string_field(1)
+    version: int = betterproto.uint32_field(2)
+    known_tree_cells: List[int] = betterproto.uint64_field(3)
+    skip_rays: bool = betterproto.bool_field(4)
 
 
 @dataclass(eq=False, repr=False)
@@ -488,6 +510,7 @@ class AppCameraInfo(betterproto.Message):
     near_plane: float = betterproto.float_field(3)
     far_plane: float = betterproto.float_field(4)
     control_flags: int = betterproto.int32_field(5)
+    version: int = betterproto.uint32_field(6)
 
 
 @dataclass(eq=False, repr=False)
@@ -498,6 +521,12 @@ class AppCameraRays(betterproto.Message):
     distance: float = betterproto.float_field(4)
     entities: List["AppCameraRaysEntity"] = betterproto.message_field(5)
     time_of_day: float = betterproto.float_field(6)
+    camera_position: "Vector3" = betterproto.message_field(7)
+    camera_rotation: "Vector3" = betterproto.message_field(8)
+    sample_rotation: "Vector3" = betterproto.message_field(9)
+    sample_count: int = betterproto.uint64_field(10)
+    sample_jitter: float = betterproto.float_field(11)
+    jitter_seed: int = betterproto.uint32_field(12)
 
 
 @dataclass(eq=False, repr=False)
@@ -508,3 +537,87 @@ class AppCameraRaysEntity(betterproto.Message):
     rotation: "Vector3" = betterproto.message_field(4)
     size: "Vector3" = betterproto.message_field(5)
     name: str = betterproto.string_field(6)
+
+
+@dataclass(eq=False, repr=False)
+class AppTreeCells(betterproto.Message):
+    cell_size: float = betterproto.float_field(1)
+    grid_size: int = betterproto.uint64_field(2)
+    radius: float = betterproto.float_field(3)
+    cells: List["AppTreeCellsCell"] = betterproto.message_field(4)
+
+
+@dataclass(eq=False, repr=False)
+class AppTreeCellsCell(betterproto.Message):
+    index: int = betterproto.uint32_field(1)
+    version: int = betterproto.uint32_field(2)
+    prefab_ids: List[int] = betterproto.uint32_field(3)
+    net_ids: List[int] = betterproto.uint64_field(4)
+    trees: bytes = betterproto.bytes_field(5)
+    sizes: List["Vector3"] = betterproto.message_field(6)
+
+
+@dataclass(eq=False, repr=False)
+class AppCameraView(betterproto.Message):
+    vertical_fov: float = betterproto.float_field(1)
+    camera_position: "Vector3" = betterproto.message_field(2)
+    camera_rotation: "Vector3" = betterproto.message_field(3)
+    hour: float = betterproto.float_field(4)
+    visible_entities: List["AppCameraViewVisibleEntity"] = betterproto.message_field(5)
+    removed_entities: List[int] = betterproto.uint64_field(6)
+    all_entities: bool = betterproto.bool_field(7)
+
+
+@dataclass(eq=False, repr=False)
+class AppCameraViewVisibleEntity(betterproto.Message):
+    entity_id: int = betterproto.uint64_field(1)
+    prefab_id: int = betterproto.uint32_field(2)
+    position: "Vector3" = betterproto.message_field(3)
+    rotation: "Vector3" = betterproto.message_field(4)
+    scale: float = betterproto.float_field(5)
+    flags: int = betterproto.uint64_field(6)
+    grade: int = betterproto.uint64_field(7)
+    skin: int = betterproto.uint64_field(8)
+    model_state: int = betterproto.uint64_field(9)
+    color: int = betterproto.uint32_field(10)
+    name: str = betterproto.string_field(11)
+    player: "AppCameraViewVisiblePlayer" = betterproto.message_field(12)
+    spin: "Vector3" = betterproto.message_field(13)
+    aim: "Vector3" = betterproto.message_field(14)
+    wind_speed: float = betterproto.float_field(15)
+    wind_aim: float = betterproto.float_field(16)
+    model: int = betterproto.uint32_field(17)
+    growth: float = betterproto.float_field(18)
+    fruit_scale: float = betterproto.float_field(19)
+    health: float = betterproto.float_field(20)
+
+
+@dataclass(eq=False, repr=False)
+class AppCameraViewVisiblePlayer(betterproto.Message):
+    pose: "AppCameraViewPlayerPose" = betterproto.enum_field(1)
+    wearing: List[int] = betterproto.uint64_field(2)
+    model_flags: int = betterproto.uint64_field(3)
+    mount_pose: int = betterproto.uint64_field(4)
+    water_level: float = betterproto.float_field(5)
+    body_parts: List[int] = betterproto.uint32_field(6)
+    skin_set: int = betterproto.uint32_field(7)
+    look_pitch: float = betterproto.float_field(8)
+    gesture: int = betterproto.uint32_field(9)
+    held: "AppCameraViewHeldItem" = betterproto.message_field(10)
+    held_action: int = betterproto.uint64_field(11)
+    held_action_count: int = betterproto.uint32_field(12)
+
+
+@dataclass(eq=False, repr=False)
+class AppCameraViewHeldItem(betterproto.Message):
+    prefab_id: int = betterproto.uint32_field(1)
+    flags: int = betterproto.uint64_field(2)
+    attachments: List["AppCameraViewHeldAttachment"] = betterproto.message_field(3)
+
+
+@dataclass(eq=False, repr=False)
+class AppCameraViewHeldAttachment(betterproto.Message):
+    prefab_id: int = betterproto.uint32_field(1)
+    position: "Vector3" = betterproto.message_field(2)
+    rotation: "Vector3" = betterproto.message_field(3)
+    flags: int = betterproto.uint64_field(4)

@@ -10,6 +10,7 @@ from PIL import Image
 from .commands import CommandOptions
 from .identification import ServerDetails
 from .remote.camera import CameraManager
+from .remote.camera.terrain_map import TerrainMap
 from .remote.rustplus_proto import (
     AppRequest,
     AppEmpty,
@@ -39,7 +40,6 @@ from .structs import (
 )
 from .structs.rust_error import RustError
 from .utils import (
-    convert_time,
     translate_id_to_stack,
     generate_grid,
     fetch_avatar_icon,
@@ -82,6 +82,11 @@ class RustSocket:
         )
         self.seq = 1
 
+        # Cached on connect, from get_info
+        self.server_info: RustInfo | None = None
+        self.terrain_map: TerrainMap | None = None
+        self.map_margin: int = TerrainMap.DEFAULT_MARGIN
+
         if ratelimiter:
             self.ratelimiter = ratelimiter
         else:
@@ -120,9 +125,28 @@ class RustSocket:
 
     async def connect(self) -> bool:
         if await self.ws.connect():
-            await self.get_time()  # Wake up the connection
+            await self._load_server_info()  # Also wakes up the connection
             return True
         return False
+
+    async def _load_server_info(self) -> None:
+        info = await self.get_info()
+        if isinstance(info, RustError):
+            self.logger.warning(f"Could not get server info on connect: {info}")
+            return
+
+        self.server_info = info
+
+        if not info.map_image_url:
+            return
+
+        try:
+            self.terrain_map = await TerrainMap.download(
+                info.map_image_url, info.size, self.map_margin
+            )
+        except Exception as e:
+            self.terrain_map = None
+            self.logger.warning(f"Could not load the map image for cameras: {e}")
 
     async def disconnect(self) -> None:
         await self.ws.disconnect()
@@ -156,14 +180,7 @@ class RustSocket:
         if error_present(response):
             return RustError("get_time", response.response.error.error)
 
-        return RustTime(
-            response.response.time.day_length_minutes,
-            convert_time(response.response.time.sunrise),
-            convert_time(response.response.time.sunset),
-            convert_time(response.response.time.time),
-            response.response.time.time,
-            response.response.time.time_scale,
-        )
+        return RustTime(response.response.time)
 
     async def send_team_message(self, message: str) -> None:
         """
@@ -550,7 +567,7 @@ class RustSocket:
 
         return RustContents(difference, bool(returned_data.has_protection), items)
 
-    async def get_camera_manager(self, cam_id: str) -> CameraManager | RustError:
+    async def get_camera_manager(self, cam_id: str, version: int = 1) -> CameraManager | RustError:
         """
         Gets a camera manager for a given camera ID
 
@@ -563,6 +580,7 @@ class RustSocket:
         packet = await self._generate_request()
         subscribe = AppCameraSubscribe()
         subscribe.camera_id = cam_id
+        subscribe.version = version
         packet.camera_subscribe = subscribe
         response = await self.ws.send_and_get(packet)
 
@@ -572,7 +590,9 @@ class RustSocket:
         if error_present(response):
             return RustError("get_camera_manager", response.response.error.error)
 
-        return CameraManager(self, cam_id, response.response.camera_subscribe_info)
+        return CameraManager(
+            self, cam_id, response.response.camera_subscribe_info, version
+        )
 
     async def get_clan_info(self) -> RustClanInfo | RustError:
         """

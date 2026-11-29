@@ -248,7 +248,7 @@ class RustWebsocket:
                     )
                 )
 
-        elif self.is_camera_broadcast(app_message):
+        elif self.is_camera_lidar_broadcast(app_message):
             # Pipe packet into Camera Manager
             if self.debug:
                 self.logger.info(f"Updating Camera Packet: {app_message}")
@@ -257,6 +257,14 @@ class RustWebsocket:
                 await CameraManager.ACTIVE_INSTANCE.add_packet(
                     app_message.broadcast.camera_rays
                 )
+
+        elif self.is_camera_frame_broadcast(app_message):
+            # TODO
+            pass
+
+        elif self.is_camera_tree_broadcast(app_message):
+            # TODO
+            pass
 
         elif self.is_team_broadcast(app_message):
             # Team Event
@@ -352,8 +360,16 @@ class RustWebsocket:
         )
 
     @staticmethod
-    def is_camera_broadcast(app_message: AppMessage) -> bool:
+    def is_camera_lidar_broadcast(app_message: AppMessage) -> bool:
         return betterproto.serialized_on_wire(app_message.broadcast.camera_rays)
+
+    @staticmethod
+    def is_camera_frame_broadcast(app_message: AppMessage) -> bool:
+        return betterproto.serialized_on_wire(app_message.broadcast.camera_view)
+
+    @staticmethod
+    def is_camera_tree_broadcast(app_message: AppMessage) -> bool:
+        return betterproto.serialized_on_wire(app_message.broadcast.camera_trees)
 
     @staticmethod
     def is_entity_broadcast(app_message: AppMessage) -> bool:

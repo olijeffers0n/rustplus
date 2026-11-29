@@ -3,56 +3,116 @@ from importlib import resources
 from math import radians, tan
 import random
 from typing import Tuple, List, Any, Dict
+import betterproto
 import numpy as np
 from scipy.spatial import ConvexHull
 from PIL import Image, ImageDraw, ImageFont
 
+from .lidar_decoder import (
+    MAX_DISTANCE,
+    decode_legacy,
+    decode_packed,
+    generate_tiled_positions,
+    sample_jitter,
+)
 from .structures import Entity, Vector3
+from .terrain_map import TerrainMap
 
 SCIENTIST_COLOUR = "#3098f2"
 PLAYER_COLOUR = "#fa2828"
 TREE_COLOUR = "#03ad15"
 FONT_PATH = "rustplus.utils.fonts"
 
+# Lidar look, taken from the official client's point shader. Terrain (material 1) is coloured
+# from the server's map image when one is loaded; the client's palette entry for it is a pinkish
+# grey, so a grass green stands in when there is no map.
+TERRAIN_MATERIAL = 1
+# Rays that hit players. Hidden, as in the client, so they do not cover the entity overlay
+PLAYER_MATERIAL = 7
+MATERIAL_PALETTE = np.array(
+    [
+        [0.5, 0.5, 0.5],
+        [0.42, 0.55, 0.3],
+        [0.3, 0.7, 1.0],
+        [0.6, 0.6, 0.6],
+        [0.7, 0.7, 0.7],
+        [0.8, 0.6, 0.4],
+        [1.0, 0.4, 0.4],
+        [0.5, 0.5, 0.5],
+        [0.3, 0.7, 0.2],
+    ],
+    dtype=np.float32,
+)
+BRIGHTNESS = 1.15
+SATURATION = 1.8
+NEAR_TINT = np.array([1.15, 1.0, 0.85], dtype=np.float32)
+FAR_TINT = np.array([0.7, 0.9, 1.25], dtype=np.float32)
+BACKGROUND_COLOUR = (8, 10, 14)
+
+# How far (metres) lidar returns must be in front of an entity to hide it (client's rayDepthBias)
+ENTITY_DEPTH_BIAS = 1.5
+# Rays at or beyond this normalised distance are sky / misses
+SKY_THRESHOLD = 0.9
+# Points are drawn a touch under 1:1 coverage so they read as discrete returns
+POINT_SIZE_FUDGE = 0.9
+MAX_POINT_RADIUS_CELLS = 3
+
+
+def _vector(message, fallback=None) -> np.ndarray | None:
+    if message is not None and betterproto.serialized_on_wire(message):
+        return np.array([message.x, message.y, message.z], dtype=np.float64)
+    return fallback
+
 
 class Parser:
-    def __init__(self, width: int, height: int) -> None:
+    """
+    Maintains a world space point cloud of lidar returns (a ring buffer, as in the official client)
+    and renders it from the latest camera pose.
+
+    Coordinates are Rust / Unity world space: x right, y up, z forward.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        near_plane: float = 0.0,
+        far_plane: float = 1.0,
+        point_buffer_scale: float = 1.0,
+    ) -> None:
         self.width = width
         self.height = height
-        self.data_pointer = 0
-        self._rays = None
-        self._ray_lookback = [[0 for _ in range(3)] for _ in range(64)]
-        self._sample_offset = 0
-        self.colours = [
-            (127, 127, 127),
-            (204, 178, 178),
-            (76, 178, 255),
-            (153, 153, 153),
-            (178, 178, 178),
-            (204, 153, 102),
-            (255, 102, 102),
-            (255, 25, 25),
-        ]
+        self.near_plane = near_plane
+        self.far_plane = far_plane
 
         self.scale_factor = 6
-        self.colour_output = None
-        self.depth_output = None
 
-        self.reset_output()
+        self.point_count = max(1, round(width * height * point_buffer_scale))
+        self.point_positions = np.zeros((self.point_count, 3), dtype=np.float64)
+        self.point_materials = np.full(self.point_count, -1, dtype=np.int16)
+        self.point_shades = np.zeros(self.point_count, dtype=np.float32)
+        self.point_sizes = np.zeros(self.point_count, dtype=np.float32)
+        # Base RGB (0..1) before shading: palette colour, or the map colour for terrain
+        self.point_colours = np.zeros((self.point_count, 3), dtype=np.float32)
+        self._ring_index = 0
 
+        self.terrain_map: TerrainMap | None = None
+
+        # Pose of the most recent packet, used as the view when rendering
+        self.vertical_fov = 0.0
+        self.camera_position = np.zeros(3)
+        self.camera_rotation = np.zeros(3)
+
+        # Used by handle_entities to keep a stable set of trees between frames
         self.entities = []
         self.last_fov = 0
 
         self.lookup_constants = self._generate_lookup_constants(self.width, self.height)
+        self._tiled_positions: List[int] | None = None
 
     def reset_output(self) -> None:
-        self.colour_output = np.full(
-            (self.width * self.scale_factor, self.height * self.scale_factor, 3),
-            np.array([208, 230, 252]),
-        )
-        self.depth_output = np.zeros(
-            (self.width * self.scale_factor, self.height * self.scale_factor)
-        )
+        self.point_materials.fill(-1)
+        self._ring_index = 0
 
     @staticmethod
     def _generate_lookup_constants(width: int, height: int) -> List[int]:
@@ -91,152 +151,243 @@ class Parser:
         return sample_position_buffer
 
     def handle_camera_ray_data(self, data) -> None:
+        """Decodes one AppCameraRays packet and adds its returns to the point cloud."""
         if data is None:
             return
 
-        self._rays = data
-        self.data_pointer = 0
-        self._sample_offset = 2 * data.sample_offset
-        while self._sample_offset >= 2 * self.width * self.height:
-            self._sample_offset -= 2 * self.width * self.height
-        self._ray_lookback = [[0 for _ in range(3)] for _ in range(64)]
+        self.vertical_fov = data.vertical_fov
+        self.camera_position = _vector(data.camera_position, np.zeros(3))
+        sample_rotation = _vector(
+            data.sample_rotation, _vector(data.camera_rotation, np.zeros(3))
+        )
+        self.camera_rotation = _vector(data.camera_rotation, sample_rotation)
 
-    def step(self) -> None:
-        if self._rays is None:
+        if data.sample_count > 0:
+            xs, ys, jxs, jys, rays = self._read_packed(data)
+        else:
+            xs, ys, jxs, jys, rays = self._read_legacy(data)
+
+        self._add_points(xs, ys, jxs, jys, rays, sample_rotation)
+
+    def _read_packed(self, data):
+        if self._tiled_positions is None:
+            self._tiled_positions = generate_tiled_positions(self.width, self.height)
+
+        positions = self._tiled_positions
+        count = data.sample_count
+        distance, alignment, material = decode_packed(
+            data.ray_data, count, data.sample_offset, self.width, self.height
+        )
+
+        jitter_amount = data.sample_jitter
+        seed = data.jitter_seed
+        position_index = 2 * data.sample_offset
+
+        xs, ys, jxs, jys, rays = [], [], [], [], []
+        for n in range(count):
+            while position_index >= len(positions):
+                position_index -= len(positions)
+
+            x = positions[position_index]
+            y = positions[position_index + 1]
+            if x >= 0:
+                if jitter_amount:
+                    jx, jy = sample_jitter(position_index // 2, seed, jitter_amount)
+                else:
+                    jx = jy = 0.0
+                xs.append(x)
+                ys.append(y)
+                jxs.append(jx)
+                jys.append(jy)
+                rays.append((distance[n], alignment[n], material[n]))
+
+            position_index += 2
+
+        return xs, ys, jxs, jys, rays
+
+    def _read_legacy(self, data):
+        rays = decode_legacy(data.ray_data)
+        lookup = self.lookup_constants
+        wrap = len(lookup)
+        offset = 2 * data.sample_offset
+
+        xs, ys = [], []
+        for _ in rays:
+            while offset >= wrap:
+                offset -= wrap
+            xs.append(lookup[offset])
+            ys.append(lookup[offset + 1])
+            offset += 2
+
+        zeros = [0.0] * len(rays)
+        return xs, ys, zeros, zeros, rays
+
+    def _add_points(self, xs, ys, jxs, jys, rays, sample_rotation) -> None:
+        total = len(rays)
+        if total == 0:
             return
 
-        while True:
-            if self.process_rays_batch():
-                self._rays = None
-                break
+        start = self._ring_index
+        self._ring_index = (start + total) % self.point_count
 
-    def process_rays_batch(self) -> bool:
-        if self._rays is None:
-            return True
-
-        for h in range(100):
-            if self.data_pointer >= len(self._rays.ray_data) - 1:
-                return True
-
-            ray = self.next_ray(self._rays.ray_data)
-
-            while self._sample_offset >= 2 * self.width * self.height:
-                self._sample_offset -= 2 * self.width * self.height
-
-            distance = ray[0]
-            alignment = ray[1]
-            material = ray[2]
-
-            index1 = self.lookup_constants[self._sample_offset]
-            self._sample_offset += 1
-            index2 = int(
-                self.lookup_constants[self._sample_offset] * self.width + index1
+        # More samples than slots: only the last point_count survive, as in the client
+        if total > self.point_count:
+            drop = total - self.point_count
+            start = (start + drop) % self.point_count
+            xs, ys, jxs, jys, rays = (
+                xs[drop:],
+                ys[drop:],
+                jxs[drop:],
+                jys[drop:],
+                rays[drop:],
             )
-            self._sample_offset += 1
 
-            x = (index2 % self.width) * self.scale_factor
-            y = (
-                (self.width * self.height - 1 - index2) // self.width
-            ) * self.scale_factor
+        slots = (start + np.arange(len(rays))) % self.point_count
+        ray_array = np.asarray(rays, dtype=np.float64)
+        distance = ray_array[:, 0] / MAX_DISTANCE
+        alignment = ray_array[:, 1] / 63
+        material = ray_array[:, 2].astype(np.int64)
 
-            if (
-                not (distance == 1 and alignment == 0 and material == 0)
-                and material != 7
-            ):
-                self.colour_output[
-                    x : x + self.scale_factor, y : y + self.scale_factor
-                ] = MathUtils._convert_colour(
-                    (
-                        (colour := self.colours[material])[0],
-                        colour[1],
-                        colour[2],
-                        alignment,
-                    )
+        sx = np.asarray(xs, dtype=np.float64) + np.asarray(jxs, dtype=np.float64)
+        sy = np.asarray(ys, dtype=np.float64) + np.asarray(jys, dtype=np.float64)
+
+        width, height = self.width, self.height
+        world_height = 2 * math.tan(0.5 * radians(self.vertical_fov))
+
+        # Camera space direction through the (jittered) sample, z forward
+        px = (sx - width / 2) / width * world_height * (width / height)
+        py = (sy - height / 2) / height * world_height
+        norm = np.sqrt(px * px + py * py + 1)
+
+        # Radial range along the ray
+        radial = distance * self.far_plane - (self.near_plane - 0.05)
+        local = np.stack([px, py, np.ones_like(px)], axis=1) * (radial / norm)[:, None]
+
+        rotation = MathUtils.unity_rotation_matrix(sample_rotation)
+        world = local @ rotation.T + self.camera_position
+
+        hidden = (distance >= SKY_THRESHOLD) | (material == PLAYER_MATERIAL)
+        material = np.where(hidden, -1, np.where(material < 8, material, 0))
+
+        colours = MATERIAL_PALETTE[np.maximum(material, 0)]
+        if self.terrain_map is not None:
+            terrain = material == TERRAIN_MATERIAL
+            if terrain.any():
+                colours[terrain] = self.terrain_map.sample(
+                    world[terrain, 0], world[terrain, 2]
                 )
 
-            else:
-                self.colour_output[
-                    x : x + self.scale_factor, y : y + self.scale_factor
-                ] = (208, 230, 252)
-                distance = float("inf")
+        self.point_positions[slots] = world
+        self.point_materials[slots] = material
+        self.point_colours[slots] = colours
+        self.point_shades[slots] = 0.5 + 0.5 * alignment
+        # World space footprint of one sample at this depth
+        self.point_sizes[slots] = radial / norm * (world_height / height)
 
-            self.depth_output[x : x + self.scale_factor, y : y + self.scale_factor] = (
-                distance
-            )
+    def _rasterise(
+        self, out_width: int, out_height: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Projects the point cloud from the current pose.
 
-        return False
+        Returns an (out_height, out_width, 3) uint8 colour image and an (out_height, out_width)
+        depth image (radial distance in metres, inf where nothing was hit).
+        """
+        colour = np.empty((out_height, out_width, 3), dtype=np.uint8)
+        colour[:] = BACKGROUND_COLOUR
+        depth = np.full((out_height, out_width), np.inf)
 
-    def next_ray(self, ray_data) -> List[float | int]:
-        byte = ray_data[self.data_pointer]
-        self.data_pointer += 1
+        live = self.point_materials >= 0
+        if not live.any() or self.vertical_fov <= 0:
+            return colour, depth
 
-        if byte == 255:
-            second_byte = ray_data[self.data_pointer]
-            self.data_pointer += 1
-            third_byte = ray_data[self.data_pointer]
-            self.data_pointer += 1
-            fourth_byte = ray_data[self.data_pointer]
-            self.data_pointer += 1
+        rotation = MathUtils.unity_rotation_matrix(self.camera_rotation)
+        local = (self.point_positions[live] - self.camera_position) @ rotation
+        colours = self.point_colours[live]
+        shades = self.point_shades[live]
+        sizes = self.point_sizes[live]
 
-            t = (second_byte << 2) | (third_byte >> 6)
-            r = 63 & third_byte
-            i = fourth_byte
+        view_z = local[:, 2]
+        in_front = view_z > 0.05
+        local, view_z = local[in_front], view_z[in_front]
+        colours, shades, sizes = colours[in_front], shades[in_front], sizes[in_front]
+        if len(view_z) == 0:
+            return colour, depth
 
-            u = (3 * (int(t / 128) | 0) + 5 * (int(r / 16) | 0) + 7 * i) & 63
-            self._ray_lookback[u][0] = t
-            self._ray_lookback[u][1] = r
-            self._ray_lookback[u][2] = i
+        world_height = 2 * math.tan(0.5 * radians(self.vertical_fov))
+        aspect = self.width / self.height
+        cell = out_height // self.height
 
-        else:
-            c = 192 & byte
+        # Screen position, offset by half a cell so a still camera lands on the sample grid
+        screen_x = (local[:, 0] / view_z / (world_height * aspect) + 0.5) * out_width
+        screen_x += cell / 2
+        screen_y = (0.5 - local[:, 1] / view_z / world_height) * out_height
+        screen_y -= cell / 2
 
-            if c == 0:
-                h = 63 & byte
-                y = self._ray_lookback[h]
-                t = y[0]
-                r = y[1]
-                i = y[2]
+        radial = np.linalg.norm(local, axis=1)
 
-            elif c == 64:
-                p = 63 & byte
-                v = self._ray_lookback[p]
-                b = v[0]
-                w = v[1]
-                x = v[2]
-                g = ray_data[self.data_pointer]
-                self.data_pointer += 1
-                t = b + ((g >> 3) - 15)
-                r = w + ((7 & g) - 3)
-                i = x
+        # Per point RGB, following the client's fragment shader
+        base = colours * shades[:, None]
+        luma = base @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        base = np.clip(luma[:, None] + (base - luma[:, None]) * SATURATION, 0, 1)
+        far = self.far_plane if self.far_plane > 0 else 250
+        depth_t = np.clip(view_z / far, 0, 1)[:, None]
+        base = base * (NEAR_TINT + (FAR_TINT - NEAR_TINT) * depth_t)
+        base = base * BRIGHTNESS * (1 - 0.6 * depth_t)
+        point_rgb = (np.clip(base, 0, 1) * 255).astype(np.uint8)
 
-            elif c == 128:
-                R = 63 & byte
-                C = self._ray_lookback[R]
-                I = C[0]
-                P = C[1]
-                k = C[2]
+        # Splat round discs with a depth test
+        point_scale = out_height / world_height * POINT_SIZE_FUDGE
+        radius = np.minimum(
+            sizes * point_scale / view_z / 2, MAX_POINT_RADIUS_CELLS * cell
+        )
+        base_x = np.floor(screen_x).astype(np.int64)
+        base_y = np.floor(screen_y).astype(np.int64)
+        reach = int(math.ceil(radius.max()))
 
-                t = I + (ray_data[self.data_pointer] - 127)
-                self.data_pointer += 1
-                r = P
-                i = k
+        frag_pixel, frag_depth, frag_point = [], [], []
+        indices = np.arange(len(view_z))
+        for dy in range(-reach, reach + 1):
+            for dx in range(-reach, reach + 1):
+                fx = base_x + dx
+                fy = base_y + dy
+                ox = fx + 0.5 - screen_x
+                oy = fy + 0.5 - screen_y
+                covered = (ox * ox + oy * oy <= radius * radius) | (dx == 0 and dy == 0)
+                covered &= (fx >= 0) & (fx < out_width) & (fy >= 0) & (fy < out_height)
+                if not covered.any():
+                    continue
+                frag_pixel.append(fy[covered] * out_width + fx[covered])
+                frag_depth.append(view_z[covered])
+                frag_point.append(indices[covered])
 
-            else:
-                A = ray_data[self.data_pointer]
-                self.data_pointer += 1
-                F = ray_data[self.data_pointer]
-                self.data_pointer += 1
+        if frag_pixel:
+            pixel = np.concatenate(frag_pixel)
+            frag_z = np.concatenate(frag_depth)
+            point = np.concatenate(frag_point)
+            order = np.lexsort((frag_z, pixel))
+            pixel, point = pixel[order], point[order]
+            nearest = np.ones(len(pixel), dtype=bool)
+            nearest[1:] = pixel[1:] != pixel[:-1]
+            colour.reshape(-1, 3)[pixel[nearest]] = point_rgb[point[nearest]]
 
-                t = (A << 2) | (F >> 6)
-                r = 63 & F
-                i = 63 & byte
+        # Depth for entity occlusion is kept per sample cell (like the client's ray depth map) so
+        # the gaps between discs do not let entities behind geometry show through
+        cell_x = (screen_x // cell).astype(np.int64)
+        cell_y = (screen_y // cell).astype(np.int64)
+        on_grid = (
+            (cell_x >= 0) & (cell_x < self.width) & (cell_y >= 0) & (cell_y < self.height)
+        )
+        cell_depth = np.full(self.width * self.height, np.inf)
+        np.minimum.at(
+            cell_depth,
+            cell_y[on_grid] * self.width + cell_x[on_grid],
+            radial[on_grid],
+        )
+        cell_depth = cell_depth.reshape(self.height, self.width)
+        depth = np.repeat(np.repeat(cell_depth, cell, axis=0), cell, axis=1)
 
-                D = (3 * (int(t / 128) | 0) + 5 * (int(r / 16) | 0) + 7 * i) & 63
-                self._ray_lookback[D][0] = t
-                self._ray_lookback[D][1] = r
-                self._ray_lookback[D][2] = i
-
-        return [t / 1023, r / 63, i]
+        return colour, depth
 
     def handle_entities(
         self,
@@ -452,15 +603,16 @@ class Parser:
         entity_render_distance: float,
         max_entity_amount: int,
     ) -> Image.Image:
-        # We have the output array filled with RayData objects
-        # We can get the material at each pixel and use that to get the colour
-        # We can then use the alignment to get the alpha value
+        out_width = self.width * self.scale_factor
+        out_height = self.height * self.scale_factor
 
-        image = Image.new(
-            "RGBA",
-            (self.width * self.scale_factor, self.height * self.scale_factor),
-            (0, 0, 0),
-        )
+        colour, depth = self._rasterise(out_width, out_height)
+
+        # The entity renderer works on [x, y] arrays with depth normalised by the far plane
+        colour_output = colour.transpose((1, 0, 2)).astype(np.int64)
+        depth_output = depth.T / (far_plane if far_plane > 0 else 1)
+
+        image = Image.new("RGBA", (out_width, out_height), (0, 0, 0))
         draw = ImageDraw.Draw(image)
 
         if not render_entities:
@@ -468,10 +620,10 @@ class Parser:
 
         text, image_data = self.handle_entities(
             draw,
-            self.colour_output,
+            colour_output,
             entities,
             fov,
-            self.depth_output,
+            depth_output,
             far_plane,
             image.size[0],
             image.size[1],
@@ -483,12 +635,13 @@ class Parser:
         # transpose the array
         transposed_arr = image_data.transpose((1, 0, 2))
 
-        # This doesn't work:
         image = Image.fromarray(transposed_arr, "RGB")
 
         draw = ImageDraw.Draw(image)
         for pos, name, font in text:
-            draw.text(pos, name, font=font, fill="black")
+            draw.text(
+                pos, name, font=font, fill="white", stroke_width=2, stroke_fill="black"
+            )
 
         return image
 
@@ -503,6 +656,23 @@ class MathUtils:
             MathUtils.rotation_matrix(rotation), MathUtils.translation_matrix(-position)
         )
         return np.linalg.inv(matrix)
+
+    @staticmethod
+    def unity_rotation_matrix(euler_degrees) -> np.ndarray:
+        """
+        3x3 rotation for a Unity euler rotation (degrees). Unity applies Z, then X, then Y,
+        so the matrix is Ry @ Rx @ Rz. Camera space is x right, y up, z forward.
+        """
+        pitch, yaw, roll = (radians(float(v)) for v in euler_degrees)
+        cx, sx = math.cos(pitch), math.sin(pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cz, sz = math.cos(roll), math.sin(roll)
+
+        rotation_x = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+        rotation_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+        rotation_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+
+        return rotation_y @ rotation_x @ rotation_z
 
     @staticmethod
     def scale_matrix(size) -> np.ndarray:
@@ -788,9 +958,10 @@ class MathUtils:
             & (pixels[:, 1] < depth_data.shape[1])
         ]
 
-        # Get all pixels where depth_data[x, y] * far_plane > depth is true
+        # Keep pixels where nothing solid sits more than the bias in front of the entity
         pixels = pixels[
-            depth_data[pixels[:, 0], pixels[:, 1]] * far_plane > depth - 0.5
+            depth_data[pixels[:, 0], pixels[:, 1]] * far_plane
+            > depth - ENTITY_DEPTH_BIAS
         ]
 
         # Set the pixels to the colour

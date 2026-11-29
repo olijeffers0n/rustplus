@@ -21,22 +21,34 @@ class CameraManager:
     ACTIVE_INSTANCE: "CameraManager | None" = None
 
     def __init__(
-        self, rust_socket, cam_id: str, cam_info_message: AppCameraInfo
+        self,
+        rust_socket,
+        cam_id: str,
+        cam_info_message: AppCameraInfo,
+        version: int = 1,
     ) -> None:
         self.rust_socket = rust_socket
         self._cam_id: str = cam_id
-        self._last_packets: LimitedQueue = LimitedQueue(6)
+        self._version: int = version
+        # Packets waiting to be decoded into the point cloud, and the newest one seen
+        self._pending_packets: LimitedQueue = LimitedQueue(32)
+        self._last_packet: AppCameraRays | None = None
         self._cam_info_message: CameraInfo = CameraInfo(cam_info_message)
         self._open: bool = True
         self.parser: Parser = Parser(
-            self._cam_info_message.width, self._cam_info_message.height
+            self._cam_info_message.width,
+            self._cam_info_message.height,
+            self._cam_info_message.near_plane,
+            self._cam_info_message.far_plane,
         )
+        self.parser.terrain_map = getattr(rust_socket, "terrain_map", None)
         self.time_since_last_subscribe: float = time.time()
         self.frame_callbacks: Set[Callable[[Image.Image], Coroutine]] = set()
         CameraManager.ACTIVE_INSTANCE = self
 
     async def add_packet(self, packet: AppCameraRays) -> None:
-        self._last_packets.add(packet)
+        self._pending_packets.add(packet)
+        self._last_packet = packet
 
         if len(self.frame_callbacks) == 0:
             return
@@ -53,7 +65,7 @@ class CameraManager:
         return coro
 
     def has_frame_data(self) -> bool:
-        return self._last_packets is not None and len(self._last_packets) > 0
+        return self._last_packet is not None
 
     async def _create_frame(
         self,
@@ -61,23 +73,17 @@ class CameraManager:
         entity_render_distance: float | int = float("inf"),
         max_entity_amount: float | int = float("inf"),
     ) -> Image.Image | None:
-        if self._last_packets is None:
-            return None
-
-        if len(self._last_packets) == 0:
+        if self._last_packet is None:
             return None
 
         if not self._open:
             raise Exception("Camera is closed")
 
-        for i in range(len(self._last_packets)):
-            self.parser.handle_camera_ray_data(self._last_packets.get(i))
-            self.parser.step()
+        self.parser.terrain_map = getattr(self.rust_socket, "terrain_map", None)
+        while len(self._pending_packets) > 0:
+            self.parser.handle_camera_ray_data(self._pending_packets.pop())
 
-        last_packet = self._last_packets.get_last()
-
-        self._last_packets.clear()
-        self._last_packets.add(last_packet)
+        last_packet = self._last_packet
 
         return self.parser.render(
             render_entities,
@@ -88,7 +94,7 @@ class CameraManager:
             (
                 max_entity_amount
                 if max_entity_amount is not None
-                else len(self._last_packets.get_last().entities)
+                else len(last_packet.entities)
             ),
         )
 
@@ -146,13 +152,16 @@ class CameraManager:
         await self.rust_socket.ws.send_message(app_request, True)
 
         self._open = False
-        self._last_packets.clear()
+        self._pending_packets.clear()
+        self._last_packet = None
+        self.parser.reset_output()
 
     async def resubscribe(self) -> None:
 
         packet = await self.rust_socket._generate_request()
         subscribe = AppCameraSubscribe()
         subscribe.camera_id = self._cam_id
+        subscribe.version = self._version
         packet.camera_subscribe = subscribe
 
         await self.rust_socket.ws.send_message(packet, True)
@@ -162,22 +171,16 @@ class CameraManager:
         self.ACTIVE_INSTANCE = self
 
     async def get_entities_in_frame(self) -> List[Entity]:
-        if self._last_packets is None:
+        if self._last_packet is None:
             return []
 
-        if len(self._last_packets) == 0:
-            return []
-
-        return self._last_packets.get_last().entities
+        return self._last_packet.entities
 
     async def get_distance_from_player(self) -> float:
-        if self._last_packets is None:
+        if self._last_packet is None:
             return float("inf")
 
-        if len(self._last_packets) == 0:
-            return float("inf")
-
-        return self._last_packets.get_last().distance
+        return self._last_packet.distance
 
     async def get_max_distance(self) -> float:
         return self._cam_info_message.far_plane

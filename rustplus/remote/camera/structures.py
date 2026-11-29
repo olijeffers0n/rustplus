@@ -10,6 +10,7 @@ class CameraInfo:
         self.near_plane: float = camera_info_message.near_plane
         self.far_plane: float = camera_info_message.far_plane
         self.control_flags: int = camera_info_message.control_flags
+        self.version: int = camera_info_message.version
 
     def is_move_option_permissible(self, value: int) -> bool:
         return self.control_flags & value == value
@@ -17,7 +18,7 @@ class CameraInfo:
     def __str__(self) -> str:
         return (
             f"CameraInfo[width={self.width}, height={self.height}, near_plane={self.near_plane}, "
-            f"far_plane={self.far_plane}, control_flags={self.control_flags}]"
+            f"far_plane={self.far_plane}, control_flags={self.control_flags}, version={self.version}]"
         )
 
 

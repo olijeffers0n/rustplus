@@ -191,6 +191,8 @@ message AppBroadcast {
     AppClanChanged clanChanged = 7;
     AppNewClanMessage clanMessage = 8;
     AppCameraRays cameraRays = 10;
+    AppTreeCells cameraTrees = 11;
+    AppCameraView cameraView = 12;
 }
 
 message AppEmpty {
@@ -244,6 +246,11 @@ message AppInfo {
     int32 nexusId = 14;
     string nexusZone = 15;
     bool camerasEnabled = 16;
+    string levelUrl = 17;
+    string mapImageUrl = 18;
+    string changeSet = 19;
+    string branch = 20;
+    uint64 buildDate = 21;
 }
 
 message AppTime {
@@ -252,6 +259,9 @@ message AppTime {
     float sunrise = 3;
     float sunset = 4;
     float time = 5;
+    uint64 year = 6;
+    uint64 month = 7;
+    uint64 day = 8;
 }
 
 message AppMap {
@@ -404,6 +414,9 @@ message AppNewClanMessage {
 
 message AppCameraSubscribe {
     string cameraId = 1;
+    uint32 version = 2;
+    repeated uint64 knownTreeCells = 3;
+    bool skipRays = 4;
 }
 
 message AppCameraInput {
@@ -417,6 +430,7 @@ message AppCameraInfo {
     float nearPlane = 3;
     float farPlane = 4;
     int32 controlFlags = 5;
+    uint32 version = 6;
 }
 
 message AppCameraRays {
@@ -426,6 +440,12 @@ message AppCameraRays {
     float distance = 4;
     repeated AppCameraRays.Entity entities = 5;
     float timeOfDay = 6;
+    Vector3 cameraPosition = 7;
+    Vector3 cameraRotation = 8;
+    Vector3 sampleRotation = 9;
+    uint64 sampleCount = 10;
+    float sampleJitter = 11;
+    uint32 jitterSeed = 12;
 
     enum EntityType {
         UnknownType = 0;
@@ -440,5 +460,92 @@ message AppCameraRays {
         Vector3 rotation = 4;
         Vector3 size = 5;
         string name = 6;
+    }
+}
+
+message AppTreeCells {
+    float cellSize = 1;
+    uint64 gridSize = 2;
+    float radius = 3;
+    repeated AppTreeCells.Cell cells = 4;
+
+    message Cell {
+        uint32 index = 1;
+        uint32 version = 2;
+        repeated uint32 prefabIds = 3;
+        repeated uint64 netIds = 4;
+        bytes trees = 5;
+        repeated Vector3 sizes = 6;
+    }
+}
+
+message AppCameraView {
+    float verticalFov = 1;
+    Vector3 cameraPosition = 2;
+    Vector3 cameraRotation = 3;
+    float hour = 4;
+    repeated AppCameraView.VisibleEntity visibleEntities = 5;
+    repeated uint64 removedEntities = 6;
+    bool allEntities = 7;
+
+    message VisibleEntity {
+        uint64 entityId = 1;
+        uint32 prefabId = 2;
+        Vector3 position = 3;
+        Vector3 rotation = 4;
+        float scale = 5;
+        uint64 flags = 6;
+        uint64 grade = 7;
+        uint64 skin = 8;
+        uint64 modelState = 9;
+        uint32 color = 10;
+        string name = 11;
+        AppCameraView.VisiblePlayer player = 12;
+        Vector3 spin = 13;
+        Vector3 aim = 14;
+        float windSpeed = 15;
+        float windAim = 16;
+        uint32 model = 17;
+        float growth = 18;
+        float fruitScale = 19;
+        float health = 20;
+    }
+    
+    message VisiblePlayer {
+        AppCameraView.PlayerPose pose = 1;
+        repeated uint64 wearing = 2;
+        uint64 modelFlags = 3;
+        uint64 mountPose = 4;
+        float waterLevel = 5;
+        repeated uint32 bodyParts = 6;
+        uint32 skinSet = 7;
+        float lookPitch = 8;
+        uint32 gesture = 9;
+        AppCameraView.HeldItem held = 10;
+        uint64 heldAction = 11;
+        uint32 heldActionCount = 12;
+    }
+
+    message HeldItem {
+        uint32 prefabId = 1;
+        uint64 flags = 2;
+        repeated AppCameraView.HeldAttachment attachments = 3;
+    }
+
+    message HeldAttachment {
+        uint32 prefabId = 1;
+        Vector3 position = 2;
+        Vector3 rotation = 3;
+        uint64 flags = 4;
+    }
+
+    enum PlayerPose
+    {
+      Standing = 0;
+      Ducked = 1;
+      Sleeping = 2;
+      Wounded = 3;
+      Mounted = 4;
+      Swimming = 5;
     }
 }
